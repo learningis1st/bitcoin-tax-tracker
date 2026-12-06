@@ -1,0 +1,5 @@
+Transaction ID,Transaction Type,Date & time,Asset Acquired,"Quantity Acquired (Bought, Received, etc)",Cost Basis (incl. fees and/or spread) (USD),Completely Sold
+tx-example-001,Buy,2024-03-10T14:22:00Z,BTC,0.02500000,1750.00,Yes
+tx-example-002,Buy,2025-06-15T09:05:30Z,BTC,0.01500000,"1,575.00",No
+tx-example-003,Buy,2025-07-01T18:40:00Z,ETH,0.50000000,1300.00,No
+tx-example-004,Reward,2026-01-20T12:00:00Z,BTC,0.00010000,10.00,No

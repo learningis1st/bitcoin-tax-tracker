@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+zero="0000000000000000000000000000000000000000"
+hooks_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+
+while read -r local_ref local_oid remote_ref _remote_oid; do
+    if [ "$local_oid" = "$zero" ]; then
+        continue
+    fi
+    case "$local_ref" in
+        refs/heads/archive|refs/original/*)
+            echo "ERROR: Ref '$local_ref' is local-only; push aborted." >&2
+            exit 1
+            ;;
+    esac
+    case "$remote_ref" in
+        refs/heads/archive|refs/original/*)
+            echo "ERROR: Remote ref '$remote_ref' is blocked; push aborted." >&2
+            exit 1
+            ;;
+    esac
+    "$hooks_dir/check-restricted.sh" --commit "$local_oid" "$local_ref"
+done
+
+exit 0

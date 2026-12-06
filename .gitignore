@@ -1,0 +1,39 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs, Databases & Backups
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.bak
+
+# Local-only tax data, ledger, exports, and exchange CSVs
+data/
+*.csv
+!examples/**/*.csv
+
+# Environment & Credentials
+.env
+.env.*
+!.env.example
+credentials.json
+secrets.json
+
+# Editor directories and files
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Python / Node / Temporary
+__pycache__/
+*.egg-info/
+node_modules/
+dist/
+build/
+.cache/

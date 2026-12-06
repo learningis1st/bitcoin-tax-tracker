@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btc-tax-tracker"
+version = "0.1.0"
+description = "Track Bitcoin acquisition lots, record specific-identification sales in a Streamlit dashboard, and generate IRS Form 8949 reports."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "pandas",
+    "plotly",
+    "requests",
+    "streamlit",
+]
+
+[tool.setuptools]
+py-modules = ["app", "ledger"]

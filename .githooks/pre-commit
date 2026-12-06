@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+hooks_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+exec "$hooks_dir/check-restricted.sh" --staged
