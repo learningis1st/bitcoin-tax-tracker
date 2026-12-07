@@ -2,6 +2,7 @@ import datetime
 from decimal import Decimal
 import math
 import re
+import sqlite3
 
 import numpy as np
 import pandas as pd
@@ -50,6 +51,22 @@ def get_btc_price() -> float:
 def ledger_ready() -> bool:
     """True when the ledger SQLite file exists and has the current schema."""
     return ledger.ledger_ready()
+
+
+def _unready_ledger_message() -> str:
+    if not ledger.DB_PATH.exists():
+        return "No ledger found. Run `make build`."
+    try:
+        with ledger.open_db() as conn:
+            issues = ledger.schema_issues(conn)
+    except sqlite3.DatabaseError as exc:
+        return f"Cannot open ledger at `{ledger.DB_PATH}` ({exc}). Existing file was not modified."
+    detail = "; ".join(issues) if issues else "unknown schema mismatch"
+    return (
+        f"Existing ledger has an incompatible schema ({detail}). "
+        f"Back up `{ledger.DB_PATH}` before migrating or rebuilding with "
+        "`python3 scripts/build_ledger.py --replace`."
+    )
 
 
 def load_lots() -> list[ledger.Lot]:
@@ -398,7 +415,7 @@ def main() -> None:
         st.session_state["sale_proceeds"] = 0.0
 
     if not ledger_ready():
-        st.error("No current ledger found. Run `make build`.")
+        st.error(_unready_ledger_message())
         return
     lots = load_lots()
     df = lots_frame(lots)

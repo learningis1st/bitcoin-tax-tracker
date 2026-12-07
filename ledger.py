@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_EVEN
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -93,8 +93,8 @@ def dec_str(value: Decimal) -> str:
 
 
 def money_str(value: Decimal) -> str:
-    """IRS-style dollars and cents, half-even, with thousands separators."""
-    quantized = value.quantize(CENT, rounding=ROUND_HALF_EVEN)
+    """IRS-style dollars and cents, half-up, with thousands separators."""
+    quantized = value.quantize(CENT, rounding=ROUND_HALF_UP)
     if quantized == 0:
         quantized = Decimal("0.00")
     return f"{quantized:,.2f}"
@@ -203,6 +203,7 @@ def _header_index(header: list[str], *names: str) -> int | None:
 
 def parse_import_text(text: str, venue: str, source: str) -> list[ImportRow]:
     """Parse one exchange CSV. `source` is only used in errors."""
+    text = text.removeprefix("\ufeff")
     reader = csv.reader(text.splitlines())
     try:
         header = next(reader)
@@ -210,6 +211,7 @@ def parse_import_text(text: str, venue: str, source: str) -> list[ImportRow]:
         return []
     if not header or not any(cell.strip() for cell in header):
         return []
+    header[0] = header[0].lstrip("\ufeff")
 
     tx_i = _header_index(header, "Transaction ID")
     date_i = _header_index(header, "Date & time", "acquisition_date", "date_acquired")
@@ -280,7 +282,7 @@ def load_import_rows(imports_dir: Path | None = None) -> list[ImportRow]:
     rows: list[ImportRow] = []
     for path in sorted(imports_dir.glob("*.csv")):
         venue = EXCHANGE_MAP.get(path.stem.lower(), path.stem.replace("-", " "))
-        rows.extend(parse_import_text(path.read_text(), venue, str(path)))
+        rows.extend(parse_import_text(path.read_text(encoding="utf-8-sig"), venue, str(path)))
     return rows
 
 
@@ -563,18 +565,20 @@ def _split_cents(total: Decimal, weights: list[Decimal]) -> list[Decimal]:
     total_weight = sum(weights, Decimal(0))
     if total_weight <= 0:
         return [Decimal(0)] * len(weights)
-    total_cents = int((total.quantize(CENT, rounding=ROUND_HALF_EVEN) / CENT))
+    total_cents = int((total.quantize(CENT, rounding=ROUND_HALF_UP) / CENT))
+    sign = -1 if total_cents < 0 else 1
+    abs_cents = abs(total_cents)
     cents: list[int] = []
     remainders: list[tuple[Decimal, Decimal, int]] = []
     for idx, weight in enumerate(weights):
-        exact = Decimal(total_cents) * weight / total_weight
+        exact = Decimal(abs_cents) * weight / total_weight
         base = int(exact.to_integral_value(rounding=ROUND_DOWN))
         cents.append(base)
         remainders.append((exact - base, weight, -idx))
-    shortfall = total_cents - sum(cents)
+    shortfall = abs_cents - sum(cents)
     for _, _, neg_idx in sorted(remainders, reverse=True)[:shortfall]:
         cents[-neg_idx] += 1
-    return [Decimal(c) * CENT for c in cents]
+    return [Decimal(sign * c) * CENT for c in cents]
 
 
 def form_8949_rows(conn: sqlite3.Connection, *, year: int | None = None) -> list[FormRow]:
@@ -636,16 +640,27 @@ def form_8949_rows(conn: sqlite3.Connection, *, year: int | None = None) -> list
     return form_rows
 
 
-def schema_is_current(conn: sqlite3.Connection) -> bool:
-    """False for a missing ledger or one built from the archived git history."""
+def schema_issues(conn: sqlite3.Connection) -> list[str]:
+    """Return human-readable schema mismatches against EXPECTED_TABLES."""
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    issues: list[str] = []
     for table, expected_cols in EXPECTED_TABLES.items():
         if table not in tables:
-            return False
+            issues.append(f"missing table '{table}'")
+            continue
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        if columns != expected_cols:
-            return False
-    return True
+        missing = sorted(expected_cols - columns)
+        extra = sorted(columns - expected_cols)
+        if missing:
+            issues.append(f"table '{table}' missing columns: {', '.join(missing)}")
+        if extra:
+            issues.append(f"table '{table}' has unexpected columns: {', '.join(extra)}")
+    return issues
+
+
+def schema_is_current(conn: sqlite3.Connection) -> bool:
+    """False for a missing ledger or one built from the archived git history."""
+    return not schema_issues(conn)
 
 
 def ledger_ready(path: Path | None = None) -> bool:
@@ -669,12 +684,23 @@ def _import_matches_lot(row: ImportRow, lot: Lot) -> bool:
     )
 
 
+def _verify_ref_match(row: ImportRow, prior: Lot) -> None:
+    if not _import_matches_lot(row, prior):
+        raise LedgerError(
+            f"import {row.source_ref} disagrees with lot {prior.id} "
+            f"({row.venue} {row.acquired_on} {row.quantity} @ {row.cost_basis} vs "
+            f"{prior.venue} {prior.acquired_on} {prior.quantity} @ {prior.cost_basis})"
+        )
+
+
 def upsert_imports(conn: sqlite3.Connection, rows: list[ImportRow]) -> tuple[int, int]:
     """Insert open acquisition rows that are not already lots.
 
     Rows marked completely sold are skipped. Those sales are already filed.
-    Rows with a source_ref match on that ref. Other rows match one-for-one on
-    venue, date, quantity, and cost basis. Existing lots are never updated.
+    Rows with a source_ref match on that ref first, then fall back one-for-one
+    to unmatched ref-less lots by venue, date, quantity, and cost basis.
+    Rows without a source_ref match against ref-less lots first, then fall
+    back to unmatched ref-ful lots. Existing lots are never updated.
     """
     rows = [row for row in rows if not row.completely_sold]
     existing = [
@@ -691,43 +717,71 @@ def upsert_imports(conn: sqlite3.Connection, rows: list[ImportRow]) -> tuple[int
         )
     ]
     by_ref = {lot.source_ref: lot for lot in existing if lot.source_ref}
-    available = [lot for lot in existing if not lot.source_ref]
+    unmatched_no_ref = [lot for lot in existing if not lot.source_ref]
+    unmatched_with_ref = [lot for lot in existing if lot.source_ref]
+    consumed_ids: set[int] = set()
+    resolved = [False] * len(rows)
     inserted = 0
     matched = 0
 
+    def _pop_match(pool: list[Lot], row: ImportRow) -> Lot | None:
+        for i, lot in enumerate(pool):
+            if lot.id not in consumed_ids and _import_matches_lot(row, lot):
+                pool.pop(i)
+                consumed_ids.add(lot.id)
+                return lot
+        return None
+
     with conn:
-        for row in rows:
+        # Claim exact source_ref matches first so ref-less rows cannot steal them.
+        for idx, row in enumerate(rows):
+            if not row.source_ref:
+                continue
+            prior = by_ref.get(row.source_ref)
+            if prior is None:
+                continue
+            _verify_ref_match(row, prior)
+            consumed_ids.add(prior.id)
+            resolved[idx] = True
+            matched += 1
+
+        # Match ref-less rows against ref-less lots before cross-pool fallback.
+        for idx, row in enumerate(rows):
+            if resolved[idx] or row.source_ref:
+                continue
+            if _pop_match(unmatched_no_ref, row) is not None:
+                resolved[idx] = True
+                matched += 1
+
+        for idx, row in enumerate(rows):
+            if resolved[idx]:
+                continue
             if row.source_ref:
                 prior = by_ref.get(row.source_ref)
-                if prior is None:
-                    lot_id = insert_lot(conn, row)
-                    inserted += 1
-                    by_ref[row.source_ref] = Lot(
-                        id=lot_id,
-                        acquired_on=row.acquired_on,
-                        venue=row.venue,
-                        quantity=row.quantity,
-                        cost_basis=row.cost_basis,
-                        source_ref=row.source_ref,
-                    )
+                if prior is not None:
+                    _verify_ref_match(row, prior)
+                    matched += 1
                     continue
-                if not _import_matches_lot(row, prior):
-                    raise LedgerError(
-                        f"import {row.source_ref} disagrees with lot {prior.id} "
-                        f"({row.venue} {row.acquired_on} {row.quantity} @ {row.cost_basis} vs "
-                        f"{prior.venue} {prior.acquired_on} {prior.quantity} @ {prior.cost_basis})"
-                    )
-                matched += 1
+                hit = _pop_match(unmatched_no_ref, row)
+                if hit is not None:
+                    by_ref[row.source_ref] = hit
+                    matched += 1
+                    continue
+                lot_id = insert_lot(conn, row)
+                inserted += 1
+                by_ref[row.source_ref] = Lot(
+                    id=lot_id,
+                    acquired_on=row.acquired_on,
+                    venue=row.venue,
+                    quantity=row.quantity,
+                    cost_basis=row.cost_basis,
+                    source_ref=row.source_ref,
+                )
                 continue
 
-            hit_at = next(
-                (i for i, lot in enumerate(available) if _import_matches_lot(row, lot)),
-                None,
-            )
-            if hit_at is None:
+            if _pop_match(unmatched_with_ref, row) is not None:
+                matched += 1
+            else:
                 insert_lot(conn, row)
                 inserted += 1
-            else:
-                available.pop(hit_at)
-                matched += 1
     return inserted, matched

@@ -17,6 +17,11 @@ class FormattingAndDatesTests(unittest.TestCase):
         self.assertEqual(ledger.qty_str(Decimal("0.01500000")), "0.015")
         self.assertEqual(ledger.qty_str(Decimal("0.00000000")), "0")
         self.assertEqual(ledger.money_str(Decimal("-0.001")), "0.00")
+        self.assertEqual(ledger.money_str(Decimal("0.005")), "0.01")
+        self.assertEqual(ledger.money_str(Decimal("0.015")), "0.02")
+        self.assertEqual(ledger.money_str(Decimal("0.025")), "0.03")
+        self.assertEqual(ledger.money_str(Decimal("-0.005")), "-0.01")
+        self.assertEqual(ledger.money_str(Decimal("-0.025")), "-0.03")
         self.assertEqual(ledger.dollar_str(Decimal("1234.5")), "$1,234.50")
         self.assertEqual(ledger.dollar_str(Decimal("-1234.5")), "-$1,234.50")
         self.assertEqual(ledger.dollar_str(Decimal("1234.5"), signed=True), "+$1,234.50")
@@ -60,6 +65,19 @@ class ImportAndSchemaTests(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertTrue(parsed[0].completely_sold)
 
+    def test_parse_utf8_bom(self) -> None:
+        bom_csv = "\ufeffacquisition_date,quantity,cost_basis,completely_sold\n2025-01-01,0.01,500,no\n"
+        parsed = ledger.parse_import_text(bom_csv, "Strike", "bom.csv")
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].acquired_on, "2025-01-01")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            imports_dir = Path(tmp)
+            (imports_dir / "strike.csv").write_bytes(bom_csv.encode("utf-8"))
+            rows = ledger.load_import_rows(imports_dir)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].venue, "Strike")
+
     def test_schema_is_current_and_ledger_ready(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "ledger.sqlite"
@@ -98,6 +116,73 @@ class ImportAndSchemaTests(unittest.TestCase):
                 ]
                 with self.assertRaises(ledger.LedgerError):
                     ledger.upsert_imports(conn, mismatched)
+
+    def test_upsert_imports_cross_pool_ref_changes(self) -> None:
+        # 1. Ref-less lots imported first, then re-imported with source_refs.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            no_refs = [
+                ledger.ImportRow("2025-01-01", "Strike", Decimal("0.01"), Decimal("500"), None, False),
+                ledger.ImportRow("2025-01-02", "Strike", Decimal("0.02"), Decimal("900"), None, False),
+            ]
+            with_refs = [
+                ledger.ImportRow("2025-01-01", "Strike", Decimal("0.01"), Decimal("500"), "tx-1", False),
+                ledger.ImportRow("2025-01-02", "Strike", Decimal("0.02"), Decimal("900"), "tx-2", False),
+            ]
+            with ledger.open_db(db_path) as conn:
+                ledger.init_db(conn)
+                self.assertEqual(ledger.upsert_imports(conn, no_refs), (2, 0))
+                self.assertEqual(ledger.upsert_imports(conn, with_refs), (0, 2))
+                open_lots = ledger.load_open_lots(conn)
+                self.assertEqual(len(open_lots), 2)
+                self.assertEqual(sum((l.quantity for l in open_lots), Decimal(0)), Decimal("0.03"))
+
+        # 2. Ref-ful lots imported first, then re-imported without source_refs.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            with ledger.open_db(db_path) as conn:
+                ledger.init_db(conn)
+                self.assertEqual(ledger.upsert_imports(conn, with_refs), (2, 0))
+                self.assertEqual(ledger.upsert_imports(conn, no_refs), (0, 2))
+                open_lots = ledger.load_open_lots(conn)
+                self.assertEqual(len(open_lots), 2)
+                self.assertEqual(sum((l.quantity for l in open_lots), Decimal(0)), Decimal("0.03"))
+
+        # 3. Exact source_ref and ref-less pool precedence avoids stealing across identical lots.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            seed = [
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), "tx-1", False),
+            ]
+            mixed = [
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), None, False),
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), "tx-1", False),
+            ]
+            with ledger.open_db(db_path) as conn:
+                ledger.init_db(conn)
+                self.assertEqual(ledger.upsert_imports(conn, seed), (1, 0))
+                # The ref-less row must not consume tx-1's lot; it inserts as a new lot.
+                self.assertEqual(ledger.upsert_imports(conn, mixed), (1, 1))
+                self.assertEqual(len(ledger.load_open_lots(conn)), 2)
+                # Re-running mixed matches both 1-for-1.
+                self.assertEqual(ledger.upsert_imports(conn, mixed), (0, 2))
+
+        # 4. Duplicate source_ref in a single import falling back to a ref-less lot.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.sqlite"
+            seed_no_refs = [
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), None, False),
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), None, False),
+            ]
+            dup_ref = [
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), "tx-1", False),
+                ledger.ImportRow("2025-01-01", "Coinbase", Decimal("0.01"), Decimal("500"), "tx-1", False),
+            ]
+            with ledger.open_db(db_path) as conn:
+                ledger.init_db(conn)
+                self.assertEqual(ledger.upsert_imports(conn, seed_no_refs), (2, 0))
+                self.assertEqual(ledger.upsert_imports(conn, dup_ref), (0, 2))
+                self.assertEqual(len(ledger.load_open_lots(conn)), 2)
 
 
 class DisposalAndForm8949Tests(unittest.TestCase):
@@ -170,6 +255,15 @@ class DisposalAndForm8949Tests(unittest.TestCase):
         parts = ledger._split_cents(Decimal("10.00"), [Decimal("1"), Decimal("1"), Decimal("1")])
         self.assertEqual(sum(parts, Decimal(0)), Decimal("10.00"))
         self.assertEqual(sorted(parts), [Decimal("3.33"), Decimal("3.33"), Decimal("3.34")])
+
+        neg_parts = ledger._split_cents(Decimal("-10.00"), [Decimal("1"), Decimal("1"), Decimal("1")])
+        self.assertEqual(sum(neg_parts, Decimal(0)), Decimal("-10.00"))
+        self.assertEqual(sorted(neg_parts), [Decimal("-3.34"), Decimal("-3.33"), Decimal("-3.33")])
+
+        half_up_pos = ledger._split_cents(Decimal("10.005"), [Decimal("1"), Decimal("1")])
+        self.assertEqual(sum(half_up_pos, Decimal(0)), Decimal("10.01"))
+        half_up_neg = ledger._split_cents(Decimal("-10.005"), [Decimal("1"), Decimal("1")])
+        self.assertEqual(sum(half_up_neg, Decimal(0)), Decimal("-10.01"))
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "ledger.sqlite"
